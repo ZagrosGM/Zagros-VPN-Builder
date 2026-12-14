@@ -10,6 +10,75 @@ import stat
 import sys
 from pathlib import Path
 
+#: RQ serializer used for build jobs.
+#:
+#: RQ's default is **pickle**, which turns the job hash into a
+#: code-execution surface: whoever can write to Redis can have this
+#: worker (root, host network, worker token) unpickle arbitrary
+#: objects (issue #5 / security report #20, finding 3: "RQ pickle →
+#: RCE"). The panel defaults its queue to JSON
+#: (``rq.serializers.JSONSerializer``); the worker mirrors the exact
+#: same switch so both ends agree:
+#:
+#:     ZAGROS_BUILD_QUEUE_SERIALIZER=pickle
+#:
+#: is an explicit opt-out for an old panel image that still enqueues
+#: pickle. The worker container receives no environment injection —
+#: the panel's .env is mounted read-only at /code/.env — so the
+#: setting is read from the process environment first (wins) and from
+#: that file second.
+#:
+#: Unlike the panel's status reads (which fall back to the other
+#: serializer so old jobs stay visible), the worker deliberately has
+#: NO pickle fallback in json mode: dequeuing untrusted pickle would
+#: reintroduce the very RCE this setting closes. A legacy pickle job
+#: fails the job loudly with a DeserializationError instead of running.
+_SERIALIZER_ENV = "ZAGROS_BUILD_QUEUE_SERIALIZER"
+_DEFAULT_ENV_FILE = "/code/.env"
+_JSON = "json"
+_PICKLE = "pickle"
+
+
+def _read_env_value(name: str) -> str:
+    """Read *name* from os.environ, falling back to the mounted env file."""
+    value = os.environ.get(name)
+    if value is not None:
+        return value
+    path = os.environ.get("ZAGROS_ENV_FILE") or _DEFAULT_ENV_FILE
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, raw = line.partition("=")
+                if key.strip() == name:
+                    return raw.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def _serializer_name() -> str:
+    raw = (_read_env_value(_SERIALIZER_ENV) or "").strip().lower()
+    if raw in ("pickle", "0", "false", "no", "off"):
+        return _PICKLE
+    return _JSON
+
+
+def _queue_serializer():
+    """JSONSerializer in json mode; None means RQ's default (pickle)."""
+    if _serializer_name() != _JSON:
+        return None
+    try:
+        from rq.serializers import JSONSerializer
+    except Exception:  # pragma: no cover - very old rq
+        print("warning: this rq build has no JSONSerializer; falling back "
+              "to RQ's default (pickle). Upgrade rq to remove the pickle "
+              "code-execution surface.", file=sys.stderr)
+        return None
+    return JSONSerializer
+
 
 def _write_token_file(path: Path, token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,17 +184,33 @@ def cmd_listen(args: argparse.Namespace) -> int:
         print(f"Redis unreachable at {args.redis_url}: {exc}",
               file=sys.stderr)
         return 1
-    queues = [Queue(f"builder:{label.strip()}", connection=connection)
-              for label in args.labels.split(",") if label.strip()]
+    # #20 finding 3: the panel defaults its build queue to JSON; the worker
+    # must use the exact same serializer or every dequeued job dies with a
+    # deserialization error. None = RQ's default (pickle), for the explicit
+    # ZAGROS_BUILD_QUEUE_SERIALIZER=pickle opt-out.
+    serializer = _queue_serializer()
+    labels = [label.strip() for label in args.labels.split(",")
+              if label.strip()]
+    queues = [
+        (Queue(f"builder:{label}", connection=connection,
+               serializer=serializer)
+         if serializer is not None
+         else Queue(f"builder:{label}", connection=connection))
+        for label in labels
+    ]
     if not queues:
         print("no labels given (e.g. --labels linux)", file=sys.stderr)
         return 1
     worker_cls = SimpleWorker if args.burst else Worker
-    worker = worker_cls(queues, connection=connection,
-                        name=f"zagros-builder-{args.worker_id}")
+    worker_kwargs = {"connection": connection,
+                     "name": f"zagros-builder-{args.worker_id}"}
+    if serializer is not None:
+        worker_kwargs["serializer"] = serializer
+    worker = worker_cls(queues, **worker_kwargs)
     _start_heartbeat(args, queues)
     print(f"listening as '{args.worker_id}' on "
-          f"{', '.join(q.name for q in queues)}"
+          f"{', '.join(q.name for q in queues)} "
+          f"(serializer: {_serializer_name()})"
           f"{' (burst: exit when drained)' if args.burst else ''}")
     worker.work(burst=args.burst)
     return 0

@@ -86,6 +86,20 @@ Environment knobs: `ZAGROS_PANEL_URL`, `ZAGROS_WORKER_ID`,
 `ZAGROS_REMOTE_WORKSPACE_BASE`, `ZAGROS_BUILD_EXECUTOR`,
 `ZAGROS_BUILD_TIMEOUT` (default 18000s), `ZAGROS_CLONE_TIMEOUT` (900s).
 
+### RQ job serializer (security report #20, finding 3)
+
+The build queue defaults to `rq.serializers.JSONSerializer` on **both**
+sides (the panel's `BuildQueue` and this worker's `listen`). RQ's default
+serializer is pickle, which would let anyone who can write to Redis have
+the worker (root, host network, worker token) unpickle arbitrary objects.
+`ZAGROS_BUILD_QUEUE_SERIALIZER=pickle` is an explicit opt-out for an old
+panel image. The worker reads the setting from its environment first and
+then from `ZAGROS_ENV_FILE` (default `/code/.env`, the read-only mount of
+the panel's `.env`), because the compose worker container gets no
+environment injection. In json mode the worker has no pickle fallback: a
+job queued by a pre-JSON panel fails with a DeserializationError instead
+of executing.
+
 ## Client-repo contract (v1)
 
 The checked-out source must provide an executable-by-python3

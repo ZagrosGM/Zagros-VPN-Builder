@@ -273,6 +273,41 @@ def test_rq_executes_the_panel_string_reference(tmp_path, monkeypatch):
     client.close()
 
 
+def test_rq_json_serializer_executes_the_panel_string_reference(
+        tmp_path, monkeypatch):
+    """#20 finding 3: the panel now enqueues JSON; a JSON worker running
+    the panel's string reference must execute the same job end to end."""
+    rq = pytest.importorskip("rq")
+    redis = pytest.importorskip("redis")
+    serializers = pytest.importorskip("rq.serializers")
+    client = redis.Redis.from_url(REDIS_URL)
+    try:
+        client.ping()
+    except Exception:
+        pytest.skip("local Redis is not running")
+    client.flushdb()
+    monkeypatch.setenv("ZAGROS_BUILD_EXECUTOR", "local")
+    repo, sha = make_repo(tmp_path)
+    sdk = _sdk_repo(tmp_path)
+    panel = FakePanel(_doc(repo, sha, {"display_name": "T"}, sdk))
+    monkeypatch.setattr(
+        "zagros_builder.worker.PanelClient.from_env",
+        classmethod(lambda cls, **kwargs: panel))
+    queue = rq.Queue("builder:test-ref-json", connection=client,
+                     serializer=serializers.JSONSerializer)
+    job = queue.enqueue("zagros_builder.worker.run_build", _payload(),
+                        job_timeout=300)
+    worker = rq.SimpleWorker(
+        [queue], connection=client, serializer=serializers.JSONSerializer)
+    worker.work(burst=True)
+    job.refresh()
+    assert job.is_finished
+    assert job.return_value()["ok"] is True
+    assert job.return_value()["reported"] is True
+    client.flushdb()
+    client.close()
+
+
 def test_v1_document_without_sdk_source_is_config_invalid(tmp_path,
                                                           monkeypatch):
     monkeypatch.setenv("ZAGROS_BUILD_EXECUTOR", "local")
